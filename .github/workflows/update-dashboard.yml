@@ -1,0 +1,57 @@
+name: Refresh Sanitized Steam Dashboard
+
+on:
+  # Run automatically every 30 minutes
+  schedule:
+    - cron: '*/30 * * * *'
+  # Allow manual one-click refresh from the GitHub Actions tab
+  workflow_dispatch:
+  # Also rebuild immediately whenever you push changes to the Python script
+  push:
+    branches: [ main ]
+    paths:
+      - 'refresh_steam_dashboard.py'
+      - '.github/workflows/update-dashboard.yml'
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+# Ensure only one deployment runs at a time
+concurrency:
+  group: "pages"
+  cancel-in-progress: false
+
+jobs:
+  build-and-deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Generate sanitized link-free HTML
+        run: |
+          mkdir -p _site
+          python3 refresh_steam_dashboard.py --output _site/index.html --cc GB
+
+      - name: Configure GitHub Pages
+        uses: actions/configure-pages@v5
+
+      - name: Upload static site artifact
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: '_site'
+
+      - name: Deploy to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4
