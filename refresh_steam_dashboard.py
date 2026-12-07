@@ -33,7 +33,7 @@ APP_DETAILS_URL = "https://store.steampowered.com/api/appdetails?appids={appid}&
 # 4 = Frequent Nudity or Sexual Content
 # 5 = General Mature Content
 # Tip: Change to {1, 2, 3, 4, 5} if you also want to hide 18+ action/shooter games.
-BLOCKED_DESCRIPTOR_IDS = {1, 3, 4}
+BLOCKED_DESCRIPTOR_IDS = {1, 2, 3, 4, 5}
 
 BLOCKED_KEYWORDS = (
     "nsfw", "hentai", "sex", "porn", "xxx", "erotic", "nude", "nudity",
@@ -114,6 +114,23 @@ def inspect_and_enrich_app(appid: int, cc: str) -> dict | None:
     if desc_ids & BLOCKED_DESCRIPTOR_IDS:
         return None
 
+    # 1. Block any app with a Steam age gate of 18+ (or 17+ ESRB Mature)
+    raw_age = str(data.get("required_age", "0")).strip().replace("+", "")
+    if raw_age.isdigit() and int(raw_age) >= 17:
+        return None
+
+    # 2. Block official PEGI 18 / ESRB Mature (M) & Adults Only (AO) ratings
+    ratings = data.get("ratings") or {}
+    for board_info in ratings.values():
+        if not isinstance(board_info, dict):
+            continue
+        rating_val = str(board_info.get("rating") or "").strip().upper()
+        req_board_age = str(board_info.get("required_age") or "0").strip().replace("+", "")
+        if rating_val in {"18", "M", "AO", "R18", "18+"}:
+            return None
+        if req_board_age.isdigit() and int(req_board_age) >= 17:
+            return None
+            
     notes = descriptors.get("notes") or ""
     if has_blocked_keyword(notes):
         return None
