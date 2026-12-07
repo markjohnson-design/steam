@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """
-Cloud-Hardened, Zero-External-Link Steam Dashboard Generator
-Fetches live player stats, 24h peaks, top sellers, and deals from official
-key-free Steam JSON endpoints, strips adult/explicit content, and outputs a
-self-contained HTML file with zero external links.
+Cloud-Hardened, Zero-External-Link, Sub-18 Steam Dashboard Generator
+Paced gently for GitHub Actions IPs, blocks all 18+ / Mature ratings and
+descriptors, and outputs a self-contained HTML file with zero external links.
 """
 
 import argparse
@@ -20,19 +19,12 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-# Official key-free Valve endpoints
 MOST_PLAYED_URL = "https://api.steampowered.com/ISteamChartsService/GetMostPlayedGames/v1/"
 CURRENT_PLAYERS_URL = "https://api.steampowered.com/ISteamUserStats/GetNumberOfCurrentPlayers/v1/?appid={appid}"
 FEATURED_CATEGORIES_URL = "https://store.steampowered.com/api/featuredcategories/?cc={cc}&l=english"
 APP_DETAILS_URL = "https://store.steampowered.com/api/appdetails?appids={appid}&cc={cc}&l=english"
 
-# Steam Content Descriptor IDs:
-# 1 = Some Nudity or Sexual Content
-# 2 = Frequent Violence or Gore
-# 3 = Adult Only Sexual Content
-# 4 = Frequent Nudity or Sexual Content
-# 5 = General Mature Content
-# Tip: Change to {1, 2, 3, 4, 5} if you also want to hide 18+ action/shooter games.
+# Block all 5 Steam mature/violence/sexual content descriptors
 BLOCKED_DESCRIPTOR_IDS = {1, 2, 3, 4, 5}
 
 BLOCKED_KEYWORDS = (
@@ -41,26 +33,28 @@ BLOCKED_KEYWORDS = (
     "18+", "uncensored", "ecchi", "futanari", "milf", "lust"
 )
 
-USER_AGENT = "SafeSteamDashboard/1.1 (GitHub Pages Static Generator)"
+USER_AGENT = "SafeSteamDashboard/1.2 (GitHub Pages Static Generator)"
 
 
-def fetch_json(url: str, timeout: int = 15, retries: int = 2) -> dict:
+def fetch_json(url: str, timeout: int = 15, retries: int = 3) -> dict:
     last_err = None
     for attempt in range(retries + 1):
         try:
             req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
             with urllib.request.urlopen(req, timeout=timeout) as resp:
-                return json.loads(resp.read().decode("utf-8"))
+                data = json.loads(resp.read().decode("utf-8"))
+                return data if isinstance(data, dict) else {}
         except urllib.error.HTTPError as err:
             last_err = err
-            if err.code == 429 and attempt < retries:
-                time.sleep(1.5 * (attempt + 1))
+            if err.code in (429, 502, 503) and attempt < retries:
+                # Longer backoff so Steam's rate-limit bucket clears cleanly
+                time.sleep(4.0 * (attempt + 1))
                 continue
             raise
         except Exception as err:
             last_err = err
             if attempt < retries:
-                time.sleep(1.0)
+                time.sleep(2.0)
                 continue
             raise
     raise RuntimeError(f"Failed fetching {url}: {last_err}")
@@ -90,111 +84,124 @@ def format_price_from_cents(cents, currency: str, is_free: bool = False) -> str:
 
 def inspect_and_enrich_app(appid: int, cc: str) -> dict | None:
     """
-    Fetches metadata and current live players for a single AppID.
-    Returns None if the app fails safety checks or cannot be resolved.
+    Fetches metadata and live player counts for a single AppID.
+    Fully wrapped against quirky Steam JSON structures and rate limits.
     """
-    time.sleep(0.15)  # Gentle pacing so GitHub cloud runner IPs avoid HTTP 429
+    time.sleep(0.4)  # Gentle pacing (~2-3 req/sec across 2 workers) to avoid HTTP 429
     try:
         raw = fetch_json(APP_DETAILS_URL.format(appid=appid, cc=cc))
-    except Exception:
-        return None
-
-    entry = raw.get(str(appid), {})
-    if not entry.get("success") or "data" not in entry:
-        return None
-
-    data = entry["data"]
-    name = (data.get("name") or "").strip()
-    if not name or has_blocked_keyword(name):
-        return None
-
-    # Block adult content descriptors
-    descriptors = data.get("content_descriptors") or {}
-    desc_ids = set(descriptors.get("ids") or [])
-    if desc_ids & BLOCKED_DESCRIPTOR_IDS:
-        return None
-
-    # 1. Block any app with a Steam age gate of 18+ (or 17+ ESRB Mature)
-    raw_age = str(data.get("required_age", "0")).strip().replace("+", "")
-    if raw_age.isdigit() and int(raw_age) >= 17:
-        return None
-
-    # 2. Block official PEGI 18 / ESRB Mature (M) & Adults Only (AO) ratings
-    ratings = data.get("ratings") or {}
-    for board_info in ratings.values():
-        if not isinstance(board_info, dict):
-            continue
-        rating_val = str(board_info.get("rating") or "").strip().upper()
-        req_board_age = str(board_info.get("required_age") or "0").strip().replace("+", "")
-        if rating_val in {"18", "M", "AO", "R18", "18+"}:
+        entry = raw.get(str(appid))
+        if not isinstance(entry, dict) or not entry.get("success"):
             return None
-        if req_board_age.isdigit() and int(req_board_age) >= 17:
-            return None
-            
-    notes = descriptors.get("notes") or ""
-    if has_blocked_keyword(notes):
-        return None
 
-    # Fetch live concurrent player count
-    current_players = 0
-    try:
-        p_raw = fetch_json(CURRENT_PLAYERS_URL.format(appid=appid))
-        current_players = int(p_raw.get("response", {}).get("player_count", 0))
-    except Exception:
+        data = entry.get("data")
+        if not isinstance(data, dict):
+            return None
+
+        name = str(data.get("name") or "").strip()
+        if not name or has_blocked_keyword(name):
+            return None
+
+        # 1. Block all mature/violent/adult content descriptors
+        descriptors = data.get("content_descriptors")
+        if isinstance(descriptors, dict):
+            desc_ids = set(descriptors.get("ids") or [])
+            if desc_ids & BLOCKED_DESCRIPTOR_IDS:
+                return None
+            notes = str(descriptors.get("notes") or "")
+            if has_blocked_keyword(notes):
+                return None
+
+        # 2. Block any app with a Steam required_age of 17+ / 18+
+        raw_age_str = re.sub(r"[^\d]", "", str(data.get("required_age") or "0"))
+        if raw_age_str and int(raw_age_str) >= 17:
+            return None
+
+        # 3. Block official PEGI 18 / ESRB Mature (M) & Adults Only (AO) ratings
+        ratings = data.get("ratings")
+        if isinstance(ratings, dict):
+            for board_info in ratings.values():
+                if not isinstance(board_info, dict):
+                    continue
+                rating_val = str(board_info.get("rating") or "").strip().upper()
+                if rating_val in {"18", "M", "AO", "R18", "18+", "MA15+", "R"}:
+                    return None
+                board_age_str = re.sub(r"[^\d]", "", str(board_info.get("required_age") or "0"))
+                if board_age_str and int(board_age_str) >= 17:
+                    return None
+
+        short_desc = html.unescape(re.sub(r"<[^>]+>", "", str(data.get("short_description") or ""))).strip()
+        if has_blocked_keyword(short_desc):
+            return None
+
+        # Fetch live concurrent player count (separate lightweight endpoint)
         current_players = 0
+        try:
+            p_raw = fetch_json(CURRENT_PLAYERS_URL.format(appid=appid), retries=1)
+            current_players = int((p_raw.get("response") or {}).get("player_count", 0))
+        except Exception:
+            current_players = 0
 
-    # Format regional price
-    is_free = bool(data.get("is_free"))
-    price_overview = data.get("price_overview") or {}
-    if is_free:
-        price_str = "Free"
-        discount_pct = 0
-    elif price_overview:
-        price_str = price_overview.get("final_formatted") or format_price_from_cents(
-            price_overview.get("final"), price_overview.get("currency", "GBP")
-        )
-        discount_pct = int(price_overview.get("discount_percent", 0))
-    else:
-        price_str = "N/A"
-        discount_pct = 0
+        # Format regional price
+        is_free = bool(data.get("is_free"))
+        price_overview = data.get("price_overview")
+        if is_free:
+            price_str = "Free"
+            discount_pct = 0
+        elif isinstance(price_overview, dict) and price_overview:
+            price_str = price_overview.get("final_formatted") or format_price_from_cents(
+                price_overview.get("final"), price_overview.get("currency", "GBP")
+            )
+            discount_pct = int(price_overview.get("discount_percent", 0))
+        else:
+            price_str = "N/A"
+            discount_pct = 0
 
-    genres = [g.get("description") for g in (data.get("genres") or []) if g.get("description")]
-    platforms_raw = data.get("platforms") or {}
-    platforms = [
-        label for key, label in (("windows", "Windows"), ("mac", "macOS"), ("linux", "Linux"))
-        if platforms_raw.get(key)
-    ]
+        genres_raw = data.get("genres")
+        genres = [
+            g.get("description") for g in (genres_raw if isinstance(genres_raw, list) else [])
+            if isinstance(g, dict) and g.get("description")
+        ]
 
-    release_info = data.get("release_date") or {}
-    release_date = release_info.get("date") or "Unknown"
-    developers = ", ".join(data.get("developers") or []) or "Unknown"
-    short_desc = html.unescape(re.sub(r"<[^>]+>", "", data.get("short_description") or "")).strip()
-    if has_blocked_keyword(short_desc):
+        platforms_raw = data.get("platforms")
+        platforms_dict = platforms_raw if isinstance(platforms_raw, dict) else {}
+        platforms = [
+            label for key, label in (("windows", "Windows"), ("mac", "macOS"), ("linux", "Linux"))
+            if platforms_dict.get(key)
+        ]
+
+        release_raw = data.get("release_date")
+        release_date = (release_raw.get("date") if isinstance(release_raw, dict) else None) or "Unknown"
+
+        devs_raw = data.get("developers")
+        developers = ", ".join(str(d) for d in devs_raw) if isinstance(devs_raw, list) and devs_raw else "Unknown"
+
+        return {
+            "appid": int(appid),
+            "name": name,
+            "current_players": current_players,
+            "price": price_str,
+            "discount_pct": discount_pct,
+            "genres": genres[:4],
+            "platforms": platforms,
+            "release_date": release_date,
+            "developers": developers,
+            "short_desc": short_desc[:260] + ("…" if len(short_desc) > 260 else ""),
+        }
+    except Exception as exc:
+        print(f"  Skipped AppID {appid}: {exc}")
         return None
-
-    return {
-        "appid": int(appid),
-        "name": name,
-        "current_players": current_players,
-        "price": price_str,
-        "discount_pct": discount_pct,
-        "genres": genres[:4],
-        "platforms": platforms,
-        "release_date": release_date,
-        "developers": developers,
-        "short_desc": short_desc[:260] + ("…" if len(short_desc) > 260 else ""),
-    }
 
 
 def collect_steam_data(cc: str, limit: int = 15) -> dict:
     print(f"[{datetime.datetime.now().strftime('%H:%M:%S')}] Querying official Steam Charts & Storefront APIs...")
 
-    # 1. Top Most Played Ranks + 24h Peaks
+    # 1. Scan deeper into Most Played (top 55) since 18+ shooters are filtered out
     ranks_raw = {}
     try:
         mp_json = fetch_json(MOST_PLAYED_URL)
-        ranks_list = mp_json.get("response", {}).get("ranks", [])
-        for item in ranks_list[:30]:
+        ranks_list = (mp_json.get("response") or {}).get("ranks") or []
+        for item in ranks_list[:55]:
             aid = item.get("appid")
             if aid:
                 ranks_raw[int(aid)] = {
@@ -204,20 +211,23 @@ def collect_steam_data(cc: str, limit: int = 15) -> dict:
     except Exception as exc:
         print(f"  Warning: MostPlayed endpoint error: {exc}")
 
-    # 2. Storefront Featured Categories (Top Sellers, Specials, New Releases)
+    # 2. Storefront Featured Categories
     cat_json = {}
     try:
         cat_json = fetch_json(FEATURED_CATEGORIES_URL.format(cc=cc))
     except Exception as exc:
         print(f"  Warning: FeaturedCategories endpoint error: {exc}")
 
-    def extract_cat_items(cat_key: str, max_items: int = 22) -> list[dict]:
-        items = (cat_json.get(cat_key) or {}).get("items") or []
+    def extract_cat_items(cat_key: str, max_items: int = 18) -> list[dict]:
+        sec = cat_json.get(cat_key)
+        items = (sec.get("items") if isinstance(sec, dict) else None) or []
         seen = set()
         clean = []
         for it in items:
+            if not isinstance(it, dict):
+                continue
             aid = it.get("id")
-            name = (it.get("name") or "").strip()
+            name = str(it.get("name") or "").strip()
             if not aid or aid in seen or has_blocked_keyword(name):
                 continue
             seen.add(aid)
@@ -226,26 +236,25 @@ def collect_steam_data(cc: str, limit: int = 15) -> dict:
                 break
         return clean
 
-    specials_candidates = extract_cat_items("specials", 22)
-    topsellers_candidates = extract_cat_items("top_sellers", 22)
-    newreleases_candidates = extract_cat_items("new_releases", 20)
+    specials_candidates = extract_cat_items("specials", 16)
+    topsellers_candidates = extract_cat_items("top_sellers", 16)
+    newreleases_candidates = extract_cat_items("new_releases", 14)
 
-    # Deduplicate AppIDs and inspect with cloud-friendly concurrency (3 workers)
-    candidate_ids = set(list(ranks_raw.keys())[:22])
+    # Deduplicate AppIDs and inspect gently with 2 workers
+    candidate_ids = set(list(ranks_raw.keys())[:32])
     for group in (specials_candidates, topsellers_candidates, newreleases_candidates):
-        for it in group[:16]:
+        for it in group[:12]:
             candidate_ids.add(int(it["id"]))
 
-    print(f"  Inspecting & content-filtering {len(candidate_ids)} unique AppIDs...")
+    print(f"  Inspecting & 18+ filtering {len(candidate_ids)} unique AppIDs (gentle cloud pacing)...")
     verified_apps: dict[int, dict] = {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
         future_map = {pool.submit(inspect_and_enrich_app, aid, cc): aid for aid in candidate_ids}
         for future in concurrent.futures.as_completed(future_map):
             result = future.result()
             if result:
                 verified_apps[result["appid"]] = result
 
-    # Assemble Most Played table
     most_played = []
     for aid, rinfo in sorted(ranks_raw.items(), key=lambda kv: kv[1]["rank"]):
         app = verified_apps.get(aid)
@@ -258,17 +267,14 @@ def collect_steam_data(cc: str, limit: int = 15) -> dict:
         if len(most_played) >= limit:
             break
 
-    # Assemble Top Sellers table
     top_sellers = []
     for it in topsellers_candidates:
         app = verified_apps.get(int(it["id"]))
-        if not app:
-            continue
-        top_sellers.append(app)
+        if app:
+            top_sellers.append(app)
         if len(top_sellers) >= limit:
             break
 
-    # Assemble Active Deals / Specials table
     specials = []
     for it in specials_candidates:
         app = verified_apps.get(int(it["id"]))
@@ -281,13 +287,11 @@ def collect_steam_data(cc: str, limit: int = 15) -> dict:
         if len(specials) >= limit:
             break
 
-    # Assemble New Releases cards
     new_releases = []
     for it in newreleases_candidates:
         app = verified_apps.get(int(it["id"]))
-        if not app:
-            continue
-        new_releases.append(app)
+        if app:
+            new_releases.append(app)
         if len(new_releases) >= 8:
             break
 
@@ -310,7 +314,7 @@ def render_locked_html(payload: dict, browser_refresh_seconds: int = 900) -> str
 
     def build_most_played_rows(items: list[dict]) -> str:
         if not items:
-            return '<tr><td colspan="4">No data available on this cycle.</td></tr>'
+            return '<tr><td colspan="4">No sub-18 titles matched in this sample.</td></tr>'
         rows = []
         for g in items:
             rows.append(
@@ -327,7 +331,7 @@ def render_locked_html(payload: dict, browser_refresh_seconds: int = 900) -> str
 
     def build_store_rows(items: list[dict], show_discount: bool = False) -> str:
         if not items:
-            return '<tr><td colspan="3">No data available on this cycle.</td></tr>'
+            return '<tr><td colspan="3">No sub-18 titles matched in this sample.</td></tr>'
         rows = []
         for g in items:
             badge = (
@@ -368,11 +372,10 @@ def render_locked_html(payload: dict, browser_refresh_seconds: int = 900) -> str
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <!-- Hardened Security Policy: Blocks ALL outbound network calls, external scripts, frames, and forms -->
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; connect-src 'none'; form-action 'none'; frame-src 'none'; base-uri 'none';">
   <meta name="referrer" content="no-referrer">
   <meta http-equiv="refresh" content="{browser_refresh_seconds}">
-  <title>SteamDB (Sanitized Live Monitor)</title>
+  <title>SteamDB (Under-18 Sanitized Live Monitor)</title>
   <style>
     :root {{
       --bg-dark: #11161d;
@@ -442,11 +445,7 @@ def render_locked_html(payload: dict, browser_refresh_seconds: int = 900) -> str
       cursor: pointer;
     }}
     .tab-btn:hover {{ color: #fff; background: var(--bg-panel); }}
-    .tab-btn.active {{
-      color: #fff;
-      background: var(--bg-panel-alt);
-      border-color: var(--border);
-    }}
+    .tab-btn.active {{ color: #fff; background: var(--bg-panel-alt); border-color: var(--border); }}
     .hero {{
       background: linear-gradient(180deg, #1a2430 0%, var(--bg-dark) 100%);
       border-bottom: 1px solid var(--border);
@@ -473,10 +472,7 @@ def render_locked_html(payload: dict, browser_refresh_seconds: int = 900) -> str
       border-radius: 6px;
       font-size: 0.92rem;
     }}
-    .filter-box input:focus {{
-      outline: 2px solid var(--accent);
-      border-color: transparent;
-    }}
+    .filter-box input:focus {{ outline: 2px solid var(--accent); border-color: transparent; }}
     main {{
       max-width: 1260px;
       margin: 0 auto;
@@ -561,15 +557,10 @@ def render_locked_html(payload: dict, browser_refresh_seconds: int = 900) -> str
       justify-content: space-between;
       gap: 0.5rem;
     }}
-    .release-card:hover, .release-card:focus {{
-      background: var(--bg-hover);
-      border-color: var(--accent);
-      outline: none;
-    }}
+    .release-card:hover, .release-card:focus {{ background: var(--bg-hover); border-color: var(--accent); outline: none; }}
     .release-meta {{ font-size: 0.75rem; color: var(--accent); font-weight: 600; text-transform: uppercase; }}
     .release-name {{ font-weight: 600; color: #fff; font-size: 0.94rem; }}
     .release-bottom {{ display: flex; justify-content: space-between; font-size: 0.82rem; color: var(--text-muted); }}
-    /* Local Inspector Modal (Replaces External Click-Throughs) */
     .modal-backdrop {{
       position: fixed;
       inset: 0;
@@ -590,13 +581,7 @@ def render_locked_html(payload: dict, browser_refresh_seconds: int = 900) -> str
       padding: 1.35rem 1.5rem;
       box-shadow: 0 20px 45px rgba(0, 0, 0, 0.55);
     }}
-    .modal-top {{
-      display: flex;
-      justify-content: space-between;
-      align-items: flex-start;
-      gap: 1rem;
-      margin-bottom: 0.85rem;
-    }}
+    .modal-top {{ display: flex; justify-content: space-between; align-items: flex-start; gap: 1rem; margin-bottom: 0.85rem; }}
     .modal-top h3 {{ font-size: 1.2rem; color: #fff; }}
     .close-btn {{
       background: var(--bg-panel-alt);
@@ -636,7 +621,7 @@ def render_locked_html(payload: dict, browser_refresh_seconds: int = 900) -> str
     <div class="header-inner">
       <div class="brand">
         <span>SteamDB Clean Monitor</span>
-        <span class="lock-pill">No External Links</span>
+        <span class="lock-pill">Under-18 &bull; No External Links</span>
       </div>
       <div class="tab-bar" role="tablist" aria-label="Dashboard Views">
         <button type="button" class="tab-btn active" data-view="all">All Panels</button>
@@ -651,7 +636,7 @@ def render_locked_html(payload: dict, browser_refresh_seconds: int = 900) -> str
     <div class="hero-inner">
       <div>
         <h1>Sanitized Steam Statistics &amp; Deals</h1>
-        <p>External links disabled &bull; Click any game row to inspect details on-page &bull; Auto-refreshed every 30 min</p>
+        <p>18+ &amp; Mature titles stripped &bull; External links disabled &bull; Click any row for on-page details</p>
       </div>
       <div class="filter-box">
         <input type="search" id="localFilter" placeholder="Filter visible games by title or AppID..." autocomplete="off" aria-label="Filter games locally">
@@ -670,7 +655,7 @@ def render_locked_html(payload: dict, browser_refresh_seconds: int = 900) -> str
         <div class="value">{html.escape(payload["region"])}</div>
       </div>
       <div class="stat-box">
-        <div class="label">Verified Safe Apps</div>
+        <div class="label">Approved Sub-18 Apps</div>
         <div class="value">{payload["approved_count"]} / {payload["inspected_count"]}</div>
       </div>
       <div class="stat-box">
@@ -703,7 +688,7 @@ def render_locked_html(payload: dict, browser_refresh_seconds: int = 900) -> str
       <div class="panel view-section" data-section="top-sellers">
         <div class="panel-header">
           <h2>Global Top Sellers</h2>
-          <span class="panel-sub">Content-filtered</span>
+          <span class="panel-sub">Under-18 filtered</span>
         </div>
         <table>
           <thead>
@@ -742,7 +727,7 @@ def render_locked_html(payload: dict, browser_refresh_seconds: int = 900) -> str
     <section class="panel view-section" data-section="releases">
       <div class="panel-header">
         <h2>Filtered New Releases</h2>
-        <span class="panel-sub">Adult &amp; unvetted descriptors stripped</span>
+        <span class="panel-sub">18+ &amp; Mature titles stripped</span>
       </div>
       <div class="releases-grid">
         {build_release_cards(payload["new_releases"])}
@@ -750,7 +735,6 @@ def render_locked_html(payload: dict, browser_refresh_seconds: int = 900) -> str
     </section>
   </main>
 
-  <!-- Self-Contained On-Page Inspector Modal -->
   <div id="detailModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
     <div class="modal">
       <div class="modal-top">
@@ -773,12 +757,11 @@ def render_locked_html(payload: dict, browser_refresh_seconds: int = 900) -> str
   </div>
 
   <footer>
-    Self-contained static dashboard. Zero external links, trackers, cookies, or login prompts.
+    Self-contained static dashboard. Zero external links, trackers, cookies, login prompts, or 18+ titles.
   </footer>
 
   <script>
     (function () {{
-      // Hard runtime lock: neutralize window.open and block any accidental anchor clicks
       window.open = function () {{ return null; }};
       document.addEventListener('click', function (e) {{
         const anchor = e.target.closest('a');
@@ -791,7 +774,6 @@ def render_locked_html(payload: dict, browser_refresh_seconds: int = 900) -> str
       const DATA = {safe_json};
       const catalog = DATA.catalog || {{}};
 
-      // Local Search Filter
       const filterInput = document.getElementById('localFilter');
       const items = document.querySelectorAll('.game-row');
       filterInput.addEventListener('input', function () {{
@@ -802,7 +784,6 @@ def render_locked_html(payload: dict, browser_refresh_seconds: int = 900) -> str
         }});
       }});
 
-      // Local View Switcher Tabs
       const tabBtns = document.querySelectorAll('.tab-btn');
       const sections = document.querySelectorAll('.view-section');
       tabBtns.forEach(function (btn) {{
@@ -820,7 +801,6 @@ def render_locked_html(payload: dict, browser_refresh_seconds: int = 900) -> str
         }});
       }});
 
-      // Local Details Drawer
       const modal = document.getElementById('detailModal');
       const closeBtn = document.getElementById('closeModalBtn');
 
@@ -882,9 +862,9 @@ def write_atomic(output_path: Path, content: str) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Generate a sanitized, link-free Steam HTML dashboard.")
-    parser.add_argument("--output", default="_site/index.html", help="Output HTML filename (default: _site/index.html)")
-    parser.add_argument("--cc", default="GB", help="Two-letter country code for regional pricing, e.g. GB or US (default: GB)")
-    parser.add_argument("--interval", type=int, default=0, help="Local loop interval in minutes (0 = run once for GitHub Actions)")
+    parser.add_argument("--output", default="_site/index.html", help="Output HTML filename")
+    parser.add_argument("--cc", default="GB", help="Two-letter country code for regional pricing (default: GB)")
+    parser.add_argument("--interval", type=int, default=0, help="Local loop interval in minutes (0 = run once)")
     args = parser.parse_args()
 
     out_path = Path(args.output).resolve()
@@ -894,7 +874,7 @@ def main() -> None:
         try:
             payload = collect_steam_data(cc=args.cc)
             if payload["approved_count"] == 0:
-                print("  Error: Zero apps returned from Steam API; aborting so previous live site stays intact.", file=sys.stderr)
+                print("  Error: Zero apps approved (likely temporary Steam rate-limit); keeping previous live site.", file=sys.stderr)
                 if args.interval <= 0:
                     sys.exit(1)
             else:
