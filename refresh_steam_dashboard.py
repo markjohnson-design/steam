@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """
-Sanitized, Zero-External-Link Steam Dashboard Generator
+Cloud-Hardened, Zero-External-Link Steam Dashboard Generator
 Fetches live player stats, 24h peaks, top sellers, and deals from official
 key-free Steam JSON endpoints, strips adult/explicit content, and outputs a
-completely self-contained HTML file with zero external links.
+self-contained HTML file with zero external links.
 """
 
 import argparse
@@ -13,6 +13,7 @@ import html
 import json
 import os
 import re
+import sys
 import tempfile
 import time
 import urllib.error
@@ -31,7 +32,7 @@ APP_DETAILS_URL = "https://store.steampowered.com/api/appdetails?appids={appid}&
 # 3 = Adult Only Sexual Content
 # 4 = Frequent Nudity or Sexual Content
 # 5 = General Mature Content
-# Add 2 and 5 to this set if you also want to block M/18+ action games (e.g. Cyberpunk/Rust).
+# Tip: Change to {1, 2, 3, 4, 5} if you also want to hide 18+ action/shooter games.
 BLOCKED_DESCRIPTOR_IDS = {1, 3, 4}
 
 BLOCKED_KEYWORDS = (
@@ -40,13 +41,29 @@ BLOCKED_KEYWORDS = (
     "18+", "uncensored", "ecchi", "futanari", "milf", "lust"
 )
 
-USER_AGENT = "SafeSteamDashboard/1.0 (Local Sanitized Generator)"
+USER_AGENT = "SafeSteamDashboard/1.1 (GitHub Pages Static Generator)"
 
 
-def fetch_json(url: str, timeout: int = 12) -> dict:
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+def fetch_json(url: str, timeout: int = 15, retries: int = 2) -> dict:
+    last_err = None
+    for attempt in range(retries + 1):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as err:
+            last_err = err
+            if err.code == 429 and attempt < retries:
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            raise
+        except Exception as err:
+            last_err = err
+            if attempt < retries:
+                time.sleep(1.0)
+                continue
+            raise
+    raise RuntimeError(f"Failed fetching {url}: {last_err}")
 
 
 def has_blocked_keyword(text: str) -> bool:
@@ -54,7 +71,9 @@ def has_blocked_keyword(text: str) -> bool:
         return False
     lowered = text.lower()
     for word in BLOCKED_KEYWORDS:
-        if re.search(rf"\b{re.escape(word)}\b", lowered) or word in ("nsfw", "hentai", "xxx", "18+") and word in lowered:
+        if word in ("nsfw", "hentai", "xxx", "18+") and word in lowered:
+            return True
+        if re.search(rf"\b{re.escape(word)}\b", lowered):
             return True
     return False
 
@@ -74,6 +93,7 @@ def inspect_and_enrich_app(appid: int, cc: str) -> dict | None:
     Fetches metadata and current live players for a single AppID.
     Returns None if the app fails safety checks or cannot be resolved.
     """
+    time.sleep(0.15)  # Gentle pacing so GitHub cloud runner IPs avoid HTTP 429
     try:
         raw = fetch_json(APP_DETAILS_URL.format(appid=appid, cc=cc))
     except Exception:
@@ -84,12 +104,12 @@ def inspect_and_enrich_app(appid: int, cc: str) -> dict | None:
         return None
 
     data = entry["data"]
-    name = data.get("name", "").strip()
+    name = (data.get("name") or "").strip()
     if not name or has_blocked_keyword(name):
         return None
 
-    # Enforce required_age / adult descriptor checks
-    descriptors = data.get("content_descriptors", {}) or {}
+    # Block adult content descriptors
+    descriptors = data.get("content_descriptors") or {}
     desc_ids = set(descriptors.get("ids") or [])
     if desc_ids & BLOCKED_DESCRIPTOR_IDS:
         return None
@@ -106,7 +126,7 @@ def inspect_and_enrich_app(appid: int, cc: str) -> dict | None:
     except Exception:
         current_players = 0
 
-    # Format price
+    # Format regional price
     is_free = bool(data.get("is_free"))
     price_overview = data.get("price_overview") or {}
     if is_free:
@@ -157,7 +177,7 @@ def collect_steam_data(cc: str, limit: int = 15) -> dict:
     try:
         mp_json = fetch_json(MOST_PLAYED_URL)
         ranks_list = mp_json.get("response", {}).get("ranks", [])
-        for item in ranks_list[:35]:
+        for item in ranks_list[:30]:
             aid = item.get("appid")
             if aid:
                 ranks_raw[int(aid)] = {
@@ -174,7 +194,7 @@ def collect_steam_data(cc: str, limit: int = 15) -> dict:
     except Exception as exc:
         print(f"  Warning: FeaturedCategories endpoint error: {exc}")
 
-    def extract_cat_items(cat_key: str, max_items: int = 25) -> list[dict]:
+    def extract_cat_items(cat_key: str, max_items: int = 22) -> list[dict]:
         items = (cat_json.get(cat_key) or {}).get("items") or []
         seen = set()
         clean = []
@@ -189,19 +209,19 @@ def collect_steam_data(cc: str, limit: int = 15) -> dict:
                 break
         return clean
 
-    specials_candidates = extract_cat_items("specials", 25)
-    topsellers_candidates = extract_cat_items("top_sellers", 25)
-    newreleases_candidates = extract_cat_items("new_releases", 25)
+    specials_candidates = extract_cat_items("specials", 22)
+    topsellers_candidates = extract_cat_items("top_sellers", 22)
+    newreleases_candidates = extract_cat_items("new_releases", 20)
 
-    # Deduplicate AppIDs to inspect via appdetails concurrently
-    candidate_ids = set(list(ranks_raw.keys())[:25])
+    # Deduplicate AppIDs and inspect with cloud-friendly concurrency (3 workers)
+    candidate_ids = set(list(ranks_raw.keys())[:22])
     for group in (specials_candidates, topsellers_candidates, newreleases_candidates):
-        for it in group[:18]:
+        for it in group[:16]:
             candidate_ids.add(int(it["id"]))
 
     print(f"  Inspecting & content-filtering {len(candidate_ids)} unique AppIDs...")
     verified_apps: dict[int, dict] = {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=3) as pool:
         future_map = {pool.submit(inspect_and_enrich_app, aid, cc): aid for aid in candidate_ids}
         for future in concurrent.futures.as_completed(future_map):
             result = future.result()
@@ -244,7 +264,7 @@ def collect_steam_data(cc: str, limit: int = 15) -> dict:
         if len(specials) >= limit:
             break
 
-    # Assemble New Releases table
+    # Assemble New Releases cards
     new_releases = []
     for it in newreleases_candidates:
         app = verified_apps.get(int(it["id"]))
@@ -255,7 +275,7 @@ def collect_steam_data(cc: str, limit: int = 15) -> dict:
             break
 
     return {
-        "updated_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+        "updated_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
         "region": cc.upper(),
         "inspected_count": len(candidate_ids),
         "approved_count": len(verified_apps),
@@ -268,7 +288,7 @@ def collect_steam_data(cc: str, limit: int = 15) -> dict:
     }
 
 
-def render_locked_html(payload: dict, browser_refresh_seconds: int = 300) -> str:
+def render_locked_html(payload: dict, browser_refresh_seconds: int = 900) -> str:
     safe_json = json.dumps(payload).replace("</", "<\\/")
 
     def build_most_played_rows(items: list[dict]) -> str:
@@ -331,11 +351,11 @@ def render_locked_html(payload: dict, browser_refresh_seconds: int = 300) -> str
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <!-- Hardened Air-Gapped Security Policy: Blocks ALL outbound network calls, frames, forms, and external assets -->
+  <!-- Hardened Security Policy: Blocks ALL outbound network calls, external scripts, frames, and forms -->
   <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:; connect-src 'none'; form-action 'none'; frame-src 'none'; base-uri 'none';">
   <meta name="referrer" content="no-referrer">
   <meta http-equiv="refresh" content="{browser_refresh_seconds}">
-  <title>SteamDB (Air-Gapped Local Monitor)</title>
+  <title>SteamDB (Sanitized Live Monitor)</title>
   <style>
     :root {{
       --bg-dark: #11161d;
@@ -393,11 +413,7 @@ def render_locked_html(payload: dict, browser_refresh_seconds: int = 300) -> str
       padding: 0.15rem 0.55rem;
       border-radius: 999px;
     }}
-    .tab-bar {{
-      display: flex;
-      flex-wrap: wrap;
-      gap: 0.45rem;
-    }}
+    .tab-bar {{ display: flex; flex-wrap: wrap; gap: 0.45rem; }}
     .tab-btn {{
       background: transparent;
       color: var(--text-muted);
@@ -430,10 +446,7 @@ def render_locked_html(payload: dict, browser_refresh_seconds: int = 300) -> str
     }}
     .hero h1 {{ font-size: 1.45rem; color: #fff; margin-bottom: 0.2rem; }}
     .hero p {{ font-size: 0.88rem; color: var(--text-muted); }}
-    .filter-box {{
-      flex: 1 1 300px;
-      max-width: 420px;
-    }}
+    .filter-box {{ flex: 1 1 300px; max-width: 420px; }}
     .filter-box input {{
       width: 100%;
       background: var(--bg-panel);
@@ -500,10 +513,7 @@ def render_locked_html(payload: dict, browser_refresh_seconds: int = 300) -> str
     td.num, th.num {{ text-align: right; font-variant-numeric: tabular-nums; }}
     .muted {{ color: var(--text-muted); width: 42px; }}
     tbody tr.game-row {{ cursor: pointer; transition: background 0.12s ease; }}
-    tbody tr.game-row:hover, tbody tr.game-row:focus {{
-      background: var(--bg-hover);
-      outline: none;
-    }}
+    tbody tr.game-row:hover, tbody tr.game-row:focus {{ background: var(--bg-hover); outline: none; }}
     tbody tr:last-child td {{ border-bottom: none; }}
     .game-title {{ font-weight: 600; color: var(--accent); display: block; }}
     .appid-tag {{ font-size: 0.74rem; color: var(--text-muted); }}
@@ -541,12 +551,7 @@ def render_locked_html(payload: dict, browser_refresh_seconds: int = 300) -> str
     }}
     .release-meta {{ font-size: 0.75rem; color: var(--accent); font-weight: 600; text-transform: uppercase; }}
     .release-name {{ font-weight: 600; color: #fff; font-size: 0.94rem; }}
-    .release-bottom {{
-      display: flex;
-      justify-content: space-between;
-      font-size: 0.82rem;
-      color: var(--text-muted);
-    }}
+    .release-bottom {{ display: flex; justify-content: space-between; font-size: 0.82rem; color: var(--text-muted); }}
     /* Local Inspector Modal (Replaces External Click-Throughs) */
     .modal-backdrop {{
       position: fixed;
@@ -585,11 +590,7 @@ def render_locked_html(payload: dict, browser_refresh_seconds: int = 300) -> str
       cursor: pointer;
       font-weight: 600;
     }}
-    .modal-desc {{
-      font-size: 0.9rem;
-      color: var(--text-muted);
-      margin-bottom: 1rem;
-    }}
+    .modal-desc {{ font-size: 0.9rem; color: var(--text-muted); margin-bottom: 1rem; }}
     .meta-grid {{
       display: grid;
       grid-template-columns: 1fr 1fr;
@@ -617,7 +618,7 @@ def render_locked_html(payload: dict, browser_refresh_seconds: int = 300) -> str
   <header>
     <div class="header-inner">
       <div class="brand">
-        <span>SteamDB Local Monitor</span>
+        <span>SteamDB Clean Monitor</span>
         <span class="lock-pill">No External Links</span>
       </div>
       <div class="tab-bar" role="tablist" aria-label="Dashboard Views">
@@ -633,7 +634,7 @@ def render_locked_html(payload: dict, browser_refresh_seconds: int = 300) -> str
     <div class="hero-inner">
       <div>
         <h1>Sanitized Steam Statistics &amp; Deals</h1>
-        <p>outbound links disabled &bull; click any title to inspect metadata locally &bull; auto-reloads every {browser_refresh_seconds // 60} min</p>
+        <p>External links disabled &bull; Click any game row to inspect details on-page &bull; Auto-refreshed every 30 min</p>
       </div>
       <div class="filter-box">
         <input type="search" id="localFilter" placeholder="Filter visible games by title or AppID..." autocomplete="off" aria-label="Filter games locally">
@@ -644,7 +645,7 @@ def render_locked_html(payload: dict, browser_refresh_seconds: int = 300) -> str
   <main>
     <section class="stats-strip" aria-label="Refresh Summary">
       <div class="stat-box">
-        <div class="label">Last Auto-Refresh</div>
+        <div class="label">Last Cloud Refresh</div>
         <div class="value">{html.escape(payload["updated_utc"])}</div>
       </div>
       <div class="stat-box">
@@ -665,7 +666,7 @@ def render_locked_html(payload: dict, browser_refresh_seconds: int = 300) -> str
       <div class="panel view-section" data-section="most-played">
         <div class="panel-header">
           <h2>Most Played Games</h2>
-          <span class="panel-sub">Click row for local details</span>
+          <span class="panel-sub">Click row for details</span>
         </div>
         <table>
           <thead>
@@ -732,7 +733,7 @@ def render_locked_html(payload: dict, browser_refresh_seconds: int = 300) -> str
     </section>
   </main>
 
-  <!-- Self-Contained Local Inspector Modal -->
+  <!-- Self-Contained On-Page Inspector Modal -->
   <div id="detailModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
     <div class="modal">
       <div class="modal-top">
@@ -755,7 +756,7 @@ def render_locked_html(payload: dict, browser_refresh_seconds: int = 300) -> str
   </div>
 
   <footer>
-    Air-gapped local HTML snapshot generated by <code>refresh_steam_dashboard.py</code>. All external click-through links are disabled.
+    Self-contained static dashboard. Zero external links, trackers, cookies, or login prompts.
   </footer>
 
   <script>
@@ -864,31 +865,35 @@ def write_atomic(output_path: Path, content: str) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="Generate a sanitized, link-free Steam HTML dashboard.")
-    parser.add_argument("--output", default="steamdb-locked.html", help="Output HTML filename (default: steamdb-locked.html)")
+    parser.add_argument("--output", default="_site/index.html", help="Output HTML filename (default: _site/index.html)")
     parser.add_argument("--cc", default="GB", help="Two-letter country code for regional pricing, e.g. GB or US (default: GB)")
-    parser.add_argument("--interval", type=int, default=0, help="Auto-refresh loop interval in minutes (0 = run once and exit)")
+    parser.add_argument("--interval", type=int, default=0, help="Local loop interval in minutes (0 = run once for GitHub Actions)")
     args = parser.parse_args()
 
     out_path = Path(args.output).resolve()
-    browser_refresh = max(args.interval * 60, 300) if args.interval > 0 else 300
+    browser_refresh = max(args.interval * 60, 900) if args.interval > 0 else 900
 
     while True:
         try:
             payload = collect_steam_data(cc=args.cc)
-            html_doc = render_locked_html(payload, browser_refresh_seconds=browser_refresh)
-            write_atomic(out_path, html_doc)
-            print(
-                f"  Saved {out_path} | Approved: {payload['approved_count']} apps "
-                f"(Filtered out: {payload['filtered_out_count']})"
-            )
-        except urllib.error.URLError as exc:
-            print(f"  Network error during refresh: {exc}")
+            if payload["approved_count"] == 0:
+                print("  Error: Zero apps returned from Steam API; aborting so previous live site stays intact.", file=sys.stderr)
+                if args.interval <= 0:
+                    sys.exit(1)
+            else:
+                html_doc = render_locked_html(payload, browser_refresh_seconds=browser_refresh)
+                write_atomic(out_path, html_doc)
+                print(
+                    f"  Saved {out_path} | Approved: {payload['approved_count']} apps "
+                    f"(Filtered out: {payload['filtered_out_count']})"
+                )
         except Exception as exc:
-            print(f"  Unexpected error during refresh: {exc}")
+            print(f"  Error during refresh: {exc}", file=sys.stderr)
+            if args.interval <= 0:
+                sys.exit(1)
 
         if args.interval <= 0:
             break
-        print(f"  Sleeping for {args.interval} minutes before next refresh (Ctrl+C to stop)...")
         time.sleep(args.interval * 60)
 
 
